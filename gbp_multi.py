@@ -27,6 +27,7 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -170,6 +171,31 @@ async def pick_date_time(frame, dt: datetime, logger: logging.Logger):
             await field.fill(value)
 
 
+async def get_location_id_from_page(page) -> str:
+    """Estrae l'ID della sede dalle iframe src sulla pagina."""
+    import re as _re
+    # Cerca negli iframe già caricati come frame Playwright
+    for f in page.frames:
+        m = _re.search(r'/local/business/(\d+)/', f.url)
+        if m:
+            return m.group(1)
+    # Cerca negli attributi src degli iframe nel DOM
+    try:
+        iframes = await page.locator('iframe[src*="/local/business/"]').all()
+        for iframe in iframes:
+            src = await iframe.get_attribute('src') or ""
+            m = _re.search(r'/local/business/(\d+)/', src)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    # Cerca nell'URL della pagina corrente
+    m = _re.search(r'/locations?/(\d+)', page.url)
+    if m:
+        return m.group(1)
+    return ""
+
+
 async def publish_post(
     page,
     post: dict,
@@ -180,7 +206,7 @@ async def publish_post(
 ) -> bool:
     """
     Pubblica o programma un singolo post su GBP.
-    Colonne CSV: title, description, date (YYYY-MM-DD HH:MM), image, cta_url, cta_type
+    Naviga direttamente alla URL del form per evitare problemi di iframe overlay.
     """
     title       = post.get("title", "").strip()
     description = post.get("description", "").strip()
@@ -200,32 +226,59 @@ async def publish_post(
     slug = (title or description)[:30].replace(" ", "_").replace("/", "-")
 
     async def save_failure_artifacts(reason: str) -> None:
-        """Salva screenshot e error.txt in caso di fallimento."""
         artifact_dir = Path("logs") / f"run_{run_ts}" / location / f"{index}_{slug}"
         artifact_dir.mkdir(parents=True, exist_ok=True)
         try:
             await page.screenshot(path=str(artifact_dir / "screenshot.png"))
-            logger.debug(f"    Screenshot salvato: {artifact_dir}/screenshot.png")
-        except Exception as ss_err:
-            logger.debug(f"    Screenshot fallito: {ss_err}")
+        except Exception:
+            pass
         (artifact_dir / "error.txt").write_text(reason, encoding="utf-8")
 
     try:
-        create_btn = await find_el(page, SELECTORS["ADD_UPDATE_BUTTON"])
-        if not create_btn:
-            msg = "Bottone 'Aggiungi aggiornamento' non trovato"
-            logger.error(f"    ❌ {msg}")
-            await save_failure_artifacts(msg)
-            return False
-        await create_btn.click()
-        await asyncio.sleep(2)
+        location_id = await get_location_id_from_page(page)
+        form_opened = False
+        frame = page
 
-        frame = await get_post_frame(page)
-        if not frame:
-            msg = "Form iframe non trovato"
-            logger.error(f"    ❌ {msg}")
-            await save_failure_artifacts(msg)
-            return False
+        if location_id:
+            form_path = "offers" if post_type == "offer" else "updates"
+            # I parametri ?knm=0&ih=lu&origin=... abilitano il form completo con sezione CTA
+            form_url = (
+                f"https://business.google.com/local/business/{location_id}"
+                f"/promote/{form_path}/add"
+                f"?knm=0&ih=lu&origin=https%3A%2F%2Fwww.google.com&hl=it"
+            )
+            await page.goto(form_url, wait_until="domcontentloaded")
+            await asyncio.sleep(2)
+            desc_check = await find_el(page, SELECTORS["DESCRIPTION_TEXTAREA"], timeout=5000)
+            if desc_check:
+                form_opened = True
+                frame = page
+
+        # Fallback: click sul bottone nella pagina sede + cerca iframe
+        if not form_opened:
+            add_btn = await find_el(page, SELECTORS["ADD_UPDATE_BUTTON"], timeout=5000)
+            if not add_btn:
+                msg = "Bottone 'Aggiungi aggiornamento' non trovato e location_id non estratto"
+                logger.error(f"    ❌ {msg}")
+                await save_failure_artifacts(msg)
+                return False
+            await add_btn.click(force=True)
+            await asyncio.sleep(3)
+            for f in page.frames:
+                if "/promote/" in f.url:
+                    frame = f
+                    form_opened = True
+                    break
+            if not form_opened:
+                desc_check = await find_el(page, SELECTORS["DESCRIPTION_TEXTAREA"], timeout=4000)
+                if desc_check:
+                    frame = page
+                    form_opened = True
+            if not form_opened:
+                msg = "Form non trovato"
+                logger.error(f"    ❌ {msg}")
+                await save_failure_artifacts(msg)
+                return False
 
         # Seleziona tipo Offer se richiesto
         if post_type == "offer":
@@ -255,26 +308,86 @@ async def publish_post(
                 logger.warning(f"    ⚠️  Preprocessing immagine fallito: {img_err}")
                 image_path = ""
         if image_path and Path(image_path).exists():
-            photo_btn = await find_el(frame, SELECTORS["PHOTO_BUTTON"], timeout=4000)
-            if photo_btn:
+            logger.info(f"    📷 Carico immagine: {image_path}")
+            uploaded = False
+            # Metodo 1: imposta direttamente il file sull'input nascosto
+            try:
+                file_input = frame.locator('input[type="file"]').first
+                await file_input.wait_for(state="attached", timeout=5000)
+                await file_input.set_input_files(image_path)
+                await asyncio.sleep(4)
+                logger.info(f"    ✅ Immagine caricata (input diretto)")
+                uploaded = True
+            except Exception as e1:
+                logger.warning(f"    ⚠️  input[type=file] fallito: {e1}")
+
+            # Metodo 2: clicca il bottone "Aggiungi foto" → file chooser
+            if not uploaded:
                 try:
-                    async with page.expect_file_chooser(timeout=5000) as fc_info:
-                        await photo_btn.click()
-                    fc = await fc_info.value
-                    await fc.set_files(image_path)
-                    await asyncio.sleep(4)
-                except Exception as e:
-                    logger.warning(f"    ⚠️  Immagine: {e}")
+                    photo_btn = await find_el(frame, SELECTORS["PHOTO_BUTTON"], timeout=4000)
+                    if photo_btn:
+                        async with page.expect_file_chooser(timeout=6000) as fc_info:
+                            await photo_btn.click()
+                        fc = await fc_info.value
+                        await fc.set_files(image_path)
+                        await asyncio.sleep(4)
+                        logger.info(f"    ✅ Immagine caricata (file chooser)")
+                        uploaded = True
+                    else:
+                        logger.warning(f"    ⚠️  Bottone foto non trovato")
+                except Exception as e2:
+                    logger.warning(f"    ⚠️  File chooser fallito: {e2}")
 
         if cta_url:
-            add_btn = await find_el(frame, SELECTORS["CTA_BUTTON"], timeout=4000)
-            if add_btn:
-                await add_btn.click()
+            try:
+                await frame.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                await asyncio.sleep(1)
+            except Exception:
+                pass
+
+            cta_type_map = {
+                "book":       "Prenota",
+                "order":      "Ordina online",
+                "buy":        "Acquista",
+                "learn more": "Scopri di più",
+                "sign up":    "Iscriviti",
+                "call":       "Chiama ora",
+            }
+            option_label = cta_type_map.get(cta_type.lower(), cta_type)
+
+            try:
+                # Step 1: clicca il chip "Pulsante" — è un <button> nel frame
+                chip = frame.locator('button:has-text("Pulsante")').first
+                await chip.wait_for(state="visible", timeout=5000)
+                await chip.click()
+                logger.info("    ✅ Chip Pulsante cliccato")
+                await asyncio.sleep(1.5)
+
+                # Step 2: il dropdown appare mostrando "Nessuno"
+                # Cliccalo per aprire, poi seleziona l'opzione giusta
+                nessuno = frame.get_by_text("Nessuno", exact=True).first
+                await nessuno.wait_for(state="visible", timeout=3000)
+                await nessuno.click()
+                await asyncio.sleep(0.8)
+
+                opt = frame.get_by_text(option_label, exact=True).first
+                await opt.wait_for(state="visible", timeout=3000)
+                await opt.click()
+                logger.info(f"    ✅ CTA tipo: {option_label}")
                 await asyncio.sleep(0.5)
-                url_field = await find_el(frame, SELECTORS["CTA_URL_INPUT"], timeout=3000)
-                if url_field:
-                    await url_field.fill(cta_url)
-                    await asyncio.sleep(0.3)
+
+                # Step 3: compila il campo URL (appare dopo aver selezionato il tipo)
+                url_input = frame.locator(
+                    'input[placeholder*="Link"], input[placeholder*="link"], '
+                    'input[placeholder*="http"], input[placeholder*="URL"], '
+                    'input[type="url"]'
+                ).first
+                await url_input.wait_for(state="visible", timeout=3000)
+                await url_input.fill(cta_url)
+                logger.info(f"    ✅ CTA link: {cta_url}")
+
+            except Exception as e:
+                logger.warning(f"    ⚠️  CTA non impostato: {e}")
 
         # Date e coupon per post Offer
         if post_type == "offer":
@@ -322,8 +435,10 @@ async def publish_post(
         publish_btn = await find_el(frame, SELECTORS["PUBLISH_BUTTON"], timeout=5000)
         if publish_btn:
             await publish_btn.click()
-            await asyncio.sleep(3)
+            await asyncio.sleep(4)
             logger.info(f"    ✅ Pubblicato: {(title or description)[:55]}")
+
+
             return True
         msg = "Bottone 'Pubblica' non trovato"
         logger.error(f"    ❌ {msg}")
@@ -367,7 +482,7 @@ async def publish_with_retry(
     return False
 
 
-def genera_csv_per_sede(nome: str, citta: str, quartiere: str, keywords: str, cta_url: str, data_inizio: str, logger: logging.Logger) -> str | None:
+def genera_csv_per_sede(nome: str, citta: str, quartiere: str, keywords: str, cta_url: str, data_inizio: str, logger: logging.Logger) -> Optional[str]:
     """
     Genera il CSV dei post per una sede tramite Anthropic SDK.
     Applica UTM auto-generati a ciascun cta_url prima di salvare.
@@ -399,13 +514,16 @@ def genera_csv_per_sede(nome: str, citta: str, quartiere: str, keywords: str, ct
         return None
 
 
-async def processa_sede(page, ristorante: dict, csv_file: str, logger: logging.Logger, run_ts: str) -> tuple[int, int]:
+async def processa_sede(page, ristorante: dict, csv_file: str, logger: logging.Logger, run_ts: str, group: str = "") -> tuple[int, int]:
     """Naviga al profilo GBP della sede e pubblica i post."""
     nome = ristorante["nome"]
 
     # ── Seleziona la sede dalla lista locations ──────────────────────
     await page.goto(GBP_LOCATIONS, wait_until="domcontentloaded")
     await asyncio.sleep(2)
+
+    if group:
+        await select_group(page, group, logger)
 
     sede_link = await find_el(page, [
         f'a:has-text("{nome}")',
@@ -417,9 +535,8 @@ async def processa_sede(page, ristorante: dict, csv_file: str, logger: logging.L
         await sede_link.click()
         await asyncio.sleep(2)
     else:
-        logger.warning(f"  ⚠️  Sede '{nome}' non trovata automaticamente.")
-        logger.info(f"  👆 Selezionala manualmente nel browser, poi premi INVIO...")
-        input()
+        logger.warning(f"  ⚠️  Sede '{nome}' non trovata automaticamente, salto.")
+        return 0, 0
 
     # ── Leggi e pubblica i post ──────────────────────────────────────
     with open(csv_file, newline="", encoding="utf-8") as f:
@@ -445,7 +562,8 @@ async def processa_sede(page, ristorante: dict, csv_file: str, logger: logging.L
             fail += 1
         await page.goto(GBP_LOCATIONS, wait_until="domcontentloaded")
         await asyncio.sleep(DELAY_POST)
-        # Riseleziona la sede
+        if group:
+            await select_group(page, group, logger)
         sede_link = await find_el(page, [f'a:has-text("{nome}")'], timeout=5000)
         if sede_link:
             await sede_link.click()
@@ -454,10 +572,220 @@ async def processa_sede(page, ristorante: dict, csv_file: str, logger: logging.L
     return ok, fail
 
 
+async def select_group(page, group: str, logger: logging.Logger) -> bool:
+    """Clicca il dropdown gruppi e seleziona il gruppo indicato. Ritorna True se riuscito."""
+    clicked = False
+    try:
+        btn = page.get_by_text("Non raggruppati", exact=False).first
+        await btn.wait_for(state="visible", timeout=5000)
+        await btn.click()
+        clicked = True
+    except Exception:
+        pass
+
+    if not clicked:
+        el = await find_el(page, [
+            '[aria-haspopup="listbox"]', '[aria-haspopup="menu"]',
+            'div[role="combobox"]', 'button[aria-expanded]',
+        ], timeout=4000)
+        if el:
+            await el.click()
+            clicked = True
+
+    if not clicked:
+        return False
+
+    await asyncio.sleep(1.5)
+    group_lower = group.lower()
+
+    # Prova via JavaScript (più affidabile su elementi React)
+    found = await page.evaluate(f"""
+        () => {{
+            const items = [...document.querySelectorAll('li, [role="option"], [role="menuitem"]')];
+            const target = items.find(el => el.innerText.toLowerCase().includes('{group_lower}'));
+            if (target) {{ target.click(); return true; }}
+            return false;
+        }}
+    """)
+    if found:
+        logger.info(f"  ✅ Gruppo '{group}' selezionato")
+        await asyncio.sleep(2)
+        return True
+
+    # Fallback Playwright
+    try:
+        opt = page.get_by_text(group, exact=False).first
+        await opt.wait_for(state="visible", timeout=3000)
+        await opt.click()
+        logger.info(f"  ✅ Gruppo '{group}' selezionato (fallback)")
+        await asyncio.sleep(2)
+        return True
+    except Exception:
+        pass
+
+    logger.warning(f"  ⚠️  Gruppo '{group}' non trovato nel menu")
+    return False
+
+
+async def discover_sedi_from_page(page, logger: logging.Logger, group: str = "Miscusi GMB Account") -> list[dict]:
+    """
+    Scopre i nomi delle sedi dalla pagina business.google.com/locations.
+    Clicca il dropdown gruppo (default: 'miscusi gmb') per filtrare le sedi corrette.
+    Ritorna lista di dict con chiave 'nome'.
+    """
+    await page.goto(GBP_LOCATIONS, wait_until="domcontentloaded")
+    await asyncio.sleep(3)
+
+    # ── Seleziona il gruppo ───────────────────────────────────────────
+    await select_group(page, group, logger)
+
+    # ── Scrapa i nomi delle sedi dalla tabella ─────────────────────────
+    await asyncio.sleep(2)
+    sedi_names: set[str] = set()
+    skip_words = {
+        "business", "google", "aggiungi", "add", "home",
+        "gestisci", "manage", "account", "tutte le sedi", "all locations",
+        "logout", "accedi", "sign in", "sign out", "non raggruppati",
+        "crea gruppo", "create group", "franchising", "attività", "stato",
+    }
+
+    # Prova prima con selettori specifici per link
+    link_selectors = [
+        'table tbody tr td:first-child a',
+        'table td:first-child a',
+        'tr td a',
+        'a[href*="/location/"]',
+        'a[href*="dashboard"]',
+    ]
+    for sel in link_selectors:
+        try:
+            elements = await page.locator(sel).all()
+            for el in elements:
+                name = (await el.inner_text()).strip().split('\n')[0].strip()
+                if name and len(name) > 3 and not any(w in name.lower() for w in skip_words):
+                    sedi_names.add(name)
+            if sedi_names:
+                break
+        except Exception:
+            continue
+
+    # Fallback: celle di tabella senza anchor
+    if not sedi_names:
+        cell_selectors = [
+            'table tbody tr td:first-child',
+            'table td:first-child',
+            'tr td:first-child',
+        ]
+        for sel in cell_selectors:
+            try:
+                elements = await page.locator(sel).all()
+                for el in elements:
+                    name = (await el.inner_text()).strip().split('\n')[0].strip()
+                    if name and len(name) > 3 and not any(w in name.lower() for w in skip_words):
+                        sedi_names.add(name)
+                if sedi_names:
+                    break
+            except Exception:
+                continue
+
+    if not sedi_names:
+        logger.error("❌ Nessuna sede trovata.")
+
+    sedi = [{"nome": name} for name in sorted(sedi_names)]
+    logger.info(f"  📍 Scoperte {len(sedi)} sedi: {[s['nome'] for s in sedi]}")
+    return sedi
+
+
+def read_sheet_with_cookies(sheet_url: str, chrome_profile_dir: str, logger) -> list:
+    """Legge il Google Sheet come CSV usando i cookie del profilo Chrome (SQLite)."""
+    import re, io as _io, sqlite3, shutil, tempfile, urllib.request, http.cookiejar
+
+    match = re.search(r'/d/([a-zA-Z0-9_-]+)', sheet_url)
+    if not match:
+        raise ValueError(f"URL Google Sheet non valido: {sheet_url}")
+    sheet_id = match.group(1)
+    csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid=0"
+    logger.info(f"  📄 Leggo Google Sheet: {csv_url}")
+
+    # Chrome cifra i cookie su macOS — leggiamo solo quelli non cifrati o usiamo il profilo Default
+    cookie_db = Path(chrome_profile_dir) / "Default" / "Cookies"
+    if not cookie_db.exists():
+        # Prova il path diretto (profilo senza "Default")
+        cookie_db = Path(chrome_profile_dir) / "Cookies"
+    if not cookie_db.exists():
+        raise FileNotFoundError(f"Cookie DB non trovato in {chrome_profile_dir}")
+
+    # Copia il DB in tmp per evitare lock di Chrome
+    tmp_db = Path(tempfile.mktemp(suffix=".db"))
+    shutil.copy2(str(cookie_db), str(tmp_db))
+
+    jar = http.cookiejar.CookieJar()
+    try:
+        conn = sqlite3.connect(str(tmp_db))
+        rows = conn.execute(
+            "SELECT host_key, name, value, path, expires_utc, is_secure FROM cookies "
+            "WHERE host_key LIKE '%google.com' AND value != ''"
+        ).fetchall()
+        conn.close()
+    finally:
+        tmp_db.unlink(missing_ok=True)
+
+    if not rows:
+        raise ValueError("Nessun cookie Google trovato nel profilo Chrome (potrebbero essere cifrati).")
+
+    # Costruisci la cookie string per la richiesta
+    cookie_header = "; ".join(f"{name}={value}" for _, name, value, _, _, _ in rows)
+
+    req = urllib.request.Request(csv_url, headers={
+        "Cookie": cookie_header,
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    })
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        content = resp.read().decode("utf-8")
+
+    logger.info(f"  📄 Sheet letto: {len(content)} caratteri")
+    reader = csv.DictReader(_io.StringIO(content))
+    return list(reader)
+
+
+async def read_sheet_with_playwright(page, sheet_url: str, logger) -> list:
+    """Wrapper async — delega a read_sheet_with_cookies (operazione sincrona)."""
+    # chrome_profile_dir viene estratto dall'URL del profilo corrente
+    # non disponibile qui, ma lo passiamo tramite la chiusura nel chiamante
+    raise NotImplementedError("Usa read_sheet_with_cookies direttamente")
+
+
+def filter_post_by_date(posts: list, date_str: str) -> Optional[dict]:
+    """Cerca il post il cui campo 'date' contiene la data (formato flessibile)."""
+    normalized = date_str.replace("/", "-").strip()
+    for post in posts:
+        d = post.get("date", "").replace("/", "-").strip()
+        if normalized in d or d.startswith(normalized) or d.endswith(normalized):
+            return post
+    return None
+
+
 async def main():
-    parser = argparse.ArgumentParser(description="GBP Post Scheduler")
+    parser = argparse.ArgumentParser(description="GBP Multi-Sede Scheduler")
     parser.add_argument("--client", default="default", help="Slug del cliente (es. miscusi)")
-    parser.add_argument("--csv", default=os.getenv("GBP_CSV_FILE", "posts.csv"), help="Percorso CSV (solo gbp_scheduler)")
+    parser.add_argument("--use-csv", default="", dest="use_csv",
+                        help="Usa questo CSV già pronto per tutte le sedi (salta la generazione)")
+    parser.add_argument("--from-sheet", default="", dest="sheet_url",
+                        help="URL Google Sheet da cui leggere i post (richiede --date)")
+    parser.add_argument("--date", default="",
+                        help="Filtra post per data dal Google Sheet (es. '22/06/2026')")
+    parser.add_argument("--image", default="",
+                        help="Path immagine da usare (override colonna image del sheet)")
+    parser.add_argument("--discover", action="store_true",
+                        help="Auto-scopre le sedi dalla pagina GBP invece di leggere ristoranti.csv")
+    parser.add_argument("--group", default="Miscusi GMB Account",
+                        help="Nome del gruppo da selezionare nel dropdown GBP (default: 'Miscusi GMB Account')")
+    parser.add_argument("--only", default="",
+                        help="Testa solo la sede che contiene questa stringa (es. 'Bergamo')")
+    parser.add_argument("--skip", default="", nargs="+",
+                        help="Salta le sedi che contengono queste stringhe (es. --skip Centrale)")
+    parser.add_argument("--wait", type=int, default=0,
+                        help="Secondi di attesa per il login invece di INVIO")
     args = parser.parse_args()
     client_slug = args.client
     chrome_profile_dir = f"./profiles/{client_slug}"
@@ -465,6 +793,268 @@ async def main():
     run_ts = datetime.utcnow().strftime("%Y%m%dT%H%M%S")
     logger = setup_logging(run_ts)
 
+    # ── Modalità --from-sheet: legge post da Google Sheet ─────────────
+    if args.sheet_url:
+        if not args.date:
+            logger.error("❌ --from-sheet richiede anche --date (es. --date '22/06/2026')")
+            sys.exit(1)
+
+        async with async_playwright() as p:
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=chrome_profile_dir,
+                channel="chrome",
+                headless=HEADLESS,
+                args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+                viewport={"width": 1280, "height": 900},
+            )
+            page = context.pages[0] if context.pages else await context.new_page()
+
+            # Controlla login
+            await page.goto("https://business.google.com", wait_until="domcontentloaded")
+            await asyncio.sleep(2)
+            if "accounts.google.com" in page.url or "signin" in page.url.lower():
+                logger.warning("⚠️  NON SEI LOGGATO — accedi nel browser aperto.")
+                wait_sec = args.wait if args.wait > 0 else 180
+                logger.info(f"   Hai {wait_sec} secondi per fare il login...")
+                for remaining in range(wait_sec, 0, -1):
+                    print(f"\r   ⏳ {remaining}s...", end="", flush=True)
+                    await asyncio.sleep(1)
+                    try:
+                        if "accounts.google.com" not in page.url and "signin" not in page.url.lower():
+                            print()
+                            logger.info("   ✅ Login rilevato, continuo.")
+                            break
+                    except Exception:
+                        break
+                print()
+
+            # Leggi il Google Sheet tramite APIRequestContext (cookie browser autenticati)
+            try:
+                import re as _re, io as _io
+                _match = _re.search(r'/d/([a-zA-Z0-9_-]+)', args.sheet_url)
+                if not _match:
+                    raise ValueError(f"URL Google Sheet non valido: {args.sheet_url}")
+                _sheet_id = _match.group(1)
+                _csv_url = f"https://docs.google.com/spreadsheets/d/{_sheet_id}/export?format=csv&gid=0"
+                logger.info(f"  📄 Leggo Google Sheet: {_csv_url}")
+                _resp = await context.request.get(_csv_url)
+                _content = await _resp.text()
+                if not _resp.ok:
+                    raise ValueError(f"HTTP {_resp.status}: {_content[:200]}")
+                logger.info(f"  📄 Sheet letto: {len(_content)} caratteri")
+
+                # Il foglio ha una riga titolo extra prima degli header reali — skippiamo la prima
+                _lines = _content.splitlines()
+                # Trova la riga degli header reali (contiene "Data" o "Tema")
+                _header_idx = 0
+                for _i, _line in enumerate(_lines):
+                    if "Data" in _line and "Tema" in _line:
+                        _header_idx = _i
+                        break
+                _csv_clean = "\n".join(_lines[_header_idx:])
+                _raw_posts = list(csv.DictReader(_io.StringIO(_csv_clean)))
+
+                # Mappa colonne foglio → formato publish_post
+                _tipo_map = {"aggiornamenti": "update", "offerte": "offer"}
+                posts = []
+                for _r in _raw_posts:
+                    _tipo = _tipo_map.get(_r.get("Tipologia di post", "").lower().strip(), "update")
+                    posts.append({
+                        "title":       _r.get("Tema", "").strip(),
+                        "description": _r.get("Testo", "").strip(),
+                        "date":        _r.get("Data", "").strip(),
+                        "image":       _r.get("Immagine", "").strip(),
+                        "cta_url":     "https://miscusi.com",
+                        "cta_type":    "Book",
+                        "post_type":   _tipo,
+                    })
+            except Exception as e:
+                logger.error(f"❌ Errore lettura Google Sheet: {e}")
+                await context.close()
+                sys.exit(1)
+
+            post = filter_post_by_date(posts, args.date)
+            if not post:
+                logger.error(f"❌ Nessun post trovato per la data '{args.date}' nel Google Sheet.")
+                logger.error(f"   Date disponibili: {[p.get('date','') for p in posts]}")
+                await context.close()
+                sys.exit(1)
+
+            logger.info(f"  ✅ Post trovato: {post.get('title', post.get('description',''))[:60]}")
+
+            # Override immagine se specificata da CLI
+            if args.image:
+                post["image"] = args.image
+
+            # Scopri sedi
+            if args.discover:
+                ristoranti = await discover_sedi_from_page(page, logger, group=args.group)
+            else:
+                if not Path(RISTORANTI_CSV).exists():
+                    logger.error(f"❌ File non trovato: {RISTORANTI_CSV}. Usa --discover.")
+                    await context.close()
+                    sys.exit(1)
+                with open(RISTORANTI_CSV, newline="", encoding="utf-8") as f:
+                    ristoranti = list(csv.DictReader(f))
+
+            # Filtri sedi
+            if args.only:
+                ristoranti = [r for r in ristoranti if args.only.lower() in r["nome"].lower()]
+                logger.info(f"  🔍 --only '{args.only}': {len(ristoranti)} sedi")
+            if args.skip:
+                skip_list = args.skip if isinstance(args.skip, list) else [args.skip]
+                ristoranti = [r for r in ristoranti if not any(s.lower() in r["nome"].lower() for s in skip_list)]
+                logger.info(f"  🔍 --skip {skip_list}: {len(ristoranti)} sedi rimanenti")
+
+            logger.info(f"\n{'═'*55}")
+            logger.info(f"  🏪  Sedi da processare: {len(ristoranti)}")
+            logger.info(f"{'═'*55}\n")
+
+            # Scrivi CSV temporaneo con il singolo post per riutilizzare processa_sede()
+            import tempfile
+            import csv as csv_module
+            tmp_csv = Path(tempfile.mktemp(suffix=".csv", dir="."))
+            fieldnames = list(post.keys()) or ["title", "description", "date", "image", "cta_url", "cta_type", "post_type"]
+            with open(tmp_csv, "w", newline="", encoding="utf-8") as f:
+                writer = csv_module.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerow(post)
+
+            total_ok = total_fail = 0
+            for r in ristoranti:
+                nome = r["nome"]
+                logger.info(f"\n{'─'*55}")
+                logger.info(f"  📍  {nome}")
+                logger.info(f"{'─'*55}")
+                ok, fail = await processa_sede(page, r, str(tmp_csv), logger, run_ts, group=args.group)
+                total_ok += ok
+                total_fail += fail
+                logger.info(f"  ✅ {ok} pubblicati  ❌ {fail} falliti")
+
+            tmp_csv.unlink(missing_ok=True)
+
+            # Salva lista sedi per uso futuro
+            locations_file = Path("locations_miscusi.txt")
+            with open(locations_file, "w", encoding="utf-8") as f:
+                for r in ristoranti:
+                    f.write(r["nome"] + "\n")
+            logger.info(f"\n  📝 Lista sedi salvata in {locations_file}")
+
+            logger.info(f"\n{'═'*55}")
+            logger.info(f"  🏁  COMPLETATO")
+            logger.info(f"  ✅  Totale pubblicati: {total_ok}")
+            logger.info(f"  ❌  Totale falliti:    {total_fail}")
+            logger.info(f"{'═'*55}\n")
+            await context.close()
+        return
+
+    # ── Modalità --use-csv: salta la generazione ──────────────────────
+    if args.use_csv:
+        if not Path(args.use_csv).exists():
+            logger.error(f"❌ CSV non trovato: {args.use_csv}")
+            sys.exit(1)
+        check_and_exit(args.use_csv)
+        logger.info(f"  📄  Modalità --use-csv: {args.use_csv}")
+
+        # Leggi location filter dal CSV (colonna 'location', vuota = tutte le sedi)
+        with open(args.use_csv, newline="", encoding="utf-8") as f:
+            csv_rows = list(csv.DictReader(f))
+        location_filter = {r.get("location", "").strip() for r in csv_rows if r.get("location", "").strip()}
+
+        async with async_playwright() as p:
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=chrome_profile_dir,
+                channel="chrome",
+                headless=HEADLESS,
+                args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+                viewport={"width": 1280, "height": 900},
+            )
+            page = context.pages[0] if context.pages else await context.new_page()
+            await page.goto("https://business.google.com", wait_until="domcontentloaded")
+            await asyncio.sleep(2)
+
+            if "accounts.google.com" in page.url or "signin" in page.url.lower():
+                logger.warning("⚠️  NON SEI LOGGATO — accedi con 'Miscusi GMB Account' nel browser aperto.")
+                wait_sec = args.wait if args.wait > 0 else 180
+                logger.info(f"   Hai {wait_sec} secondi per fare il login...")
+                for remaining in range(wait_sec, 0, -1):
+                    print(f"\r   ⏳ {remaining}s...", end="", flush=True)
+                    await asyncio.sleep(1)
+                    # Controlla se l'utente ha già fatto login
+                    try:
+                        cur = page.url
+                        if "accounts.google.com" not in cur and "signin" not in cur.lower():
+                            print()
+                            logger.info("   ✅ Login rilevato, continuo.")
+                            break
+                    except Exception:
+                        break
+                print()
+                try:
+                    await page.goto("https://business.google.com", wait_until="domcontentloaded")
+                    await asyncio.sleep(2)
+                except Exception as e:
+                    logger.error(f"❌ Browser chiuso durante il login: {e}")
+                    sys.exit(1)
+
+            # Countdown iniziale
+            if args.wait > 0:
+                logger.info(f"ℹ️  Inizio tra {args.wait}s — assicurati di essere loggato nel browser...")
+                for remaining in range(args.wait, 0, -1):
+                    print(f"\r   ⏳ {remaining}s...", end="", flush=True)
+                    await asyncio.sleep(1)
+                print()
+
+            # Scopri sedi
+            if args.discover:
+                ristoranti = await discover_sedi_from_page(page, logger, group=args.group)
+            else:
+                if not Path(RISTORANTI_CSV).exists():
+                    logger.error(f"❌ File non trovato: {RISTORANTI_CSV}. Usa --discover per auto-scoprire le sedi.")
+                    sys.exit(1)
+                with open(RISTORANTI_CSV, newline="", encoding="utf-8") as f:
+                    ristoranti = list(csv.DictReader(f))
+
+            # Filtra per colonna location se presente nel CSV
+            if location_filter:
+                ristoranti = [r for r in ristoranti if r["nome"] in location_filter]
+                logger.info(f"  🔍 Filtro location: {len(ristoranti)} sedi selezionate")
+
+            # Filtra per --only (test su una sola sede)
+            if args.only:
+                ristoranti = [r for r in ristoranti if args.only.lower() in r["nome"].lower()]
+                logger.info(f"  🔍 --only '{args.only}': {len(ristoranti)} sedi")
+
+            # Escludi con --skip (accetta più valori)
+            if args.skip:
+                skip_list = args.skip if isinstance(args.skip, list) else [args.skip]
+                ristoranti = [r for r in ristoranti if not any(s.lower() in r["nome"].lower() for s in skip_list)]
+                logger.info(f"  🔍 --skip {skip_list}: {len(ristoranti)} sedi rimanenti")
+
+            logger.info(f"\n{'═'*55}")
+            logger.info(f"  🏪  Sedi da processare: {len(ristoranti)}")
+            logger.info(f"{'═'*55}\n")
+
+            total_ok = total_fail = 0
+            for r in ristoranti:
+                nome = r["nome"]
+                logger.info(f"\n{'─'*55}")
+                logger.info(f"  📍  {nome}")
+                logger.info(f"{'─'*55}")
+                ok, fail = await processa_sede(page, r, args.use_csv, logger, run_ts, group=args.group)
+                total_ok += ok
+                total_fail += fail
+                logger.info(f"  ✅ {ok} pubblicati  ❌ {fail} falliti")
+
+            logger.info(f"\n{'═'*55}")
+            logger.info(f"  🏁  COMPLETATO")
+            logger.info(f"  ✅  Totale pubblicati: {total_ok}")
+            logger.info(f"  ❌  Totale falliti:    {total_fail}")
+            logger.info(f"{'═'*55}\n")
+            await context.close()
+        return
+
+    # ── Modalità standard: genera CSV + pubblica ──────────────────────
     if not Path(RISTORANTI_CSV).exists():
         logger.error(f"❌ File non trovato: {RISTORANTI_CSV}")
         sys.exit(1)
@@ -477,7 +1067,6 @@ async def main():
     logger.info(f"  📅  Data inizio: {DATA_INIZIO}")
     logger.info(f"{'═'*55}\n")
 
-    # ── FASE 1: Genera CSV per ogni sede con Claude Code ─────────────
     csv_files = {}
     for r in ristoranti:
         csv_file = genera_csv_per_sede(
@@ -490,12 +1079,11 @@ async def main():
             csv_files[r["nome"]] = csv_file
 
     if not csv_files:
-        logger.error("❌ Nessun CSV generato. Controlla Claude Code.")
+        logger.error("❌ Nessun CSV generato.")
         sys.exit(1)
 
     logger.info(f"\n✅ CSV generati per {len(csv_files)} sedi. Pronti per pubblicare.\n")
 
-    # ── FASE 2: Pubblica su GBP per ogni sede ────────────────────────
     async with async_playwright() as p:
         context = await p.chromium.launch_persistent_context(
             user_data_dir=chrome_profile_dir,
@@ -509,8 +1097,11 @@ async def main():
         await asyncio.sleep(2)
 
         if "accounts.google.com" in page.url or "signin" in page.url.lower():
-            logger.warning("⚠️  Fai il login Google nel browser, poi premi INVIO.")
-            input()
+            logger.warning("⚠️  Fai il login Google nel browser.")
+            try:
+                input("   Premi INVIO dopo aver fatto il login...")
+            except EOFError:
+                await asyncio.sleep(60)
 
         total_ok = total_fail = 0
         for r in ristoranti:
@@ -519,7 +1110,7 @@ async def main():
                 logger.info(f"\n⏭️  Salto {nome} (CSV non generato)")
                 continue
             logger.info(f"\n{'─'*55}")
-            logger.info(f"  📍  {nome} — {r['quartiere']}, {r['citta']}")
+            logger.info(f"  📍  {nome} — {r.get('quartiere','')}, {r.get('citta','')}")
             logger.info(f"{'─'*55}")
             ok, fail = await processa_sede(page, r, csv_files[nome], logger, run_ts)
             total_ok += ok

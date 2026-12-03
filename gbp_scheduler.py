@@ -422,6 +422,7 @@ async def main():
     parser = argparse.ArgumentParser(description="GBP Post Scheduler")
     parser.add_argument("--client", default="default", help="Slug del cliente (es. miscusi)")
     parser.add_argument("--csv", default=os.getenv("GBP_CSV_FILE", "posts.csv"), help="Percorso CSV")
+    parser.add_argument("--wait", type=int, default=0, help="Secondi di attesa prima di iniziare (invece di INVIO)")
     args = parser.parse_args()
     client_slug = args.client
     csv_file_arg = args.csv
@@ -481,15 +482,28 @@ async def main():
         await asyncio.sleep(2)
 
         if "accounts.google.com" in page.url or "signin" in page.url.lower():
-            logger.warning("⚠️  Non sei loggato.")
-            logger.info("   Accedi a Google nel browser aperto, poi torna qui e premi INVIO.")
-            input()
+            logger.warning("⚠️  Non sei loggato. Accedi a Google nel browser aperto.")
+            try:
+                input("   Premi INVIO dopo aver fatto il login...")
+            except EOFError:
+                logger.info("   Attendo 60s per il login...")
+                await asyncio.sleep(60)
             await page.goto(GBP_URL, wait_until="domcontentloaded")
             await asyncio.sleep(2)
 
-        logger.info("ℹ️  Assicurati di essere sulla pagina della sede GBP corretta.")
-        logger.info("   Premi INVIO per iniziare...\n")
-        input()
+        wait_sec = args.wait if args.wait > 0 else 0
+        if wait_sec > 0:
+            logger.info(f"ℹ️  Naviga alla sede GBP corretta nel browser. Inizio tra {wait_sec}s...")
+            for remaining in range(wait_sec, 0, -1):
+                print(f"\r   ⏳ {remaining}s...", end="", flush=True)
+                await asyncio.sleep(1)
+            print()
+        else:
+            logger.info("ℹ️  Assicurati di essere sulla pagina della sede GBP corretta.")
+            try:
+                input("   Premi INVIO per iniziare...\n")
+            except EOFError:
+                logger.info("   Modalità automatica: inizio subito.")
 
         # ── Loop principale sui post ───────────────────────────────────────────
         ok_count   = 0

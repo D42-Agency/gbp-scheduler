@@ -9,22 +9,25 @@ import re as _re
 from pathlib import Path
 from typing import Any
 
-import anthropic
 from dotenv import load_dotenv
 
 load_dotenv()
 
-_client: anthropic.Anthropic | None = None
+_client = None
 
 
-def _get_client() -> anthropic.Anthropic:
-    """Inizializza il client Anthropic (lazy singleton)."""
+def _get_client():
+    """Inizializza il client Anthropic (lazy singleton, import lazy)."""
     global _client
     if _client is None:
+        try:
+            import anthropic as _anthropic
+        except ImportError:
+            raise ImportError("Installa anthropic: pip install anthropic")
         api_key = os.getenv("ANTHROPIC_API_KEY", "")
         if not api_key:
             raise ValueError("ANTHROPIC_API_KEY non trovata in .env")
-        _client = anthropic.Anthropic(api_key=api_key)
+        _client = _anthropic.Anthropic(api_key=api_key)
     return _client
 
 

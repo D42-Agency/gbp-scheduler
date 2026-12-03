@@ -27,15 +27,23 @@ SELECTORS: dict[str, list[str]] = {
         'button:has-text("Aggiungi foto")',
     ],
     "CTA_BUTTON": [
+        'button:has-text("Aggiungi Pulsante")',
+        'button:has-text("Aggiungi pulsante")',
         'button[aria-label*="Add a button" i]',
+        'button[aria-label*="pulsante" i]',
         'button:has-text("Add a button")',
         'button:has-text("Aggiungi un pulsante")',
+        'button:has-text("Aggiungi un collegamento")',
+        'div[role="button"]:has-text("Aggiungi Pulsante")',
+        'div[role="button"]:has-text("Aggiungi un pulsante")',
     ],
     "CTA_URL_INPUT": [
         'input[type="url"]',
         'input[placeholder*="URL" i]',
         'input[placeholder*="link" i]',
         'input[placeholder*="http" i]',
+        'input[aria-label*="URL" i]',
+        'input[aria-label*="link" i]',
     ],
     "SCHEDULE_TOGGLE": [
         'input[value*="SCHEDULED" i]',

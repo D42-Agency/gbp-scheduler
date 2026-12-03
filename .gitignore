@@ -7,3 +7,6 @@ __pycache__/
 logs/
 cache/
 state.db
+
+# file temporanei
+tmp*.csv
